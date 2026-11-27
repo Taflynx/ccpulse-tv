@@ -12,7 +12,7 @@
 
 Settings come from env vars or ./config.env (see config.example.env).
 """
-import json, os, sys, tempfile, urllib.parse, urllib.request, uuid
+import json, os, sys, tempfile, time, urllib.error, urllib.parse, urllib.request, uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -93,11 +93,91 @@ def cmd_setup():
     print("album: autoplay every", INTERVAL, "s; start-up app set to Picture (reboot or pick it on the device)")
 
 
+SCAN_STATE = os.path.expanduser("~/.cache/ccpulse-tv/last-scan")
+SCAN_EVERY = 30 * 60  # seconds between subnet scans while the device is missing
+
+
+def _local_subnets():
+    """/24 prefixes of this machine's physical LAN interfaces (skips docker, VPN and loopback)."""
+    import ipaddress, subprocess
+    out = subprocess.run(["ip", "-4", "-o", "addr", "show"], capture_output=True, text=True).stdout
+    nets = []
+    for line in out.splitlines():
+        parts = line.split()
+        dev, cidr = parts[1], parts[3]
+        if dev == "lo" or dev.startswith(("docker", "br-", "veth", "tailscale", "wg", "tun")):
+            continue
+        ip = ipaddress.ip_interface(cidr)
+        if ip.ip.is_private:
+            nets.append(ipaddress.ip_network(f"{ip.ip}/24", strict=False))
+    return nets
+
+
+def find_device():
+    """Scan the local /24 networks for a GeekMagic display; returns its IP or None."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def probe(ip):
+        try:
+            with urllib.request.urlopen(f"http://{ip}/v.json", timeout=1.5) as r:
+                return ip if "GeekMagic" in r.read(200).decode(errors="replace") else None
+        except Exception:
+            return None
+    for net in _local_subnets():
+        with ThreadPoolExecutor(64) as ex:
+            for hit in ex.map(probe, (str(h) for h in net.hosts())):
+                if hit:
+                    return hit
+    return None
+
+
+def _remember_host(ip):
+    """Write the newly found address into config.env so the next run uses it directly."""
+    global HOST
+    HOST = ip
+    p = os.path.join(HERE, "config.env")
+    lines = open(p).read().splitlines() if os.path.exists(p) else []
+    lines = [l for l in lines if not l.strip().startswith("SMALLTV_HOST=")] + [f"SMALLTV_HOST={ip}"]
+    open(p, "w").write("\n".join(lines) + "\n")
+
+
+def _may_scan():
+    try:
+        if time.time() - os.path.getmtime(SCAN_STATE) < SCAN_EVERY:
+            return False
+    except OSError:
+        pass
+    os.makedirs(os.path.dirname(SCAN_STATE), exist_ok=True)
+    open(SCAN_STATE, "w").close()
+    return True
+
+
+def _log(msg):
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), msg, flush=True)
+
+
 def _push(render, name):
     with tempfile.TemporaryDirectory() as t:
         p = os.path.join(t, name)
         render(p)
-        upload(p)
+        try:
+            upload(p)
+            return
+        except (urllib.error.URLError, OSError) as e:
+            reason = getattr(e, "reason", e)
+            old = HOST
+        # the device may have a new DHCP address: look for it (rate-limited), then retry once
+        if _may_scan():
+            ip = find_device()
+            if ip and ip != old:
+                _remember_host(ip)
+                upload(p)
+                _log(f"{name}: device moved {old} -> {ip}; config.env updated, upload ok")
+                return
+            _log(f"{name}: device {old} unreachable ({reason}); not found on {', '.join(map(str, _local_subnets())) or 'any LAN'}")
+        else:
+            _log(f"{name}: device {old} unreachable ({reason})")
+        sys.exit(1)
 
 
 def cmd_usage():
